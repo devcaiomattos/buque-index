@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Buquê de tulipas</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{width:min(100vw,56.25vh);aspect-ratio:9/16;height:auto;display:block}
+</style>
+</head>
+<body>
+<canvas id="c" width="720" height="1280"></canvas>
+<script>
+(() => {
+'use strict';
+
+/* ---------- configuração ---------- */
+const W = 720, H = 1280;
+const CELL = 5, COLS = 144, ROWS = 176;      // cena = 144x176 células de 5px
+const SCENE_H = ROWS * CELL;                 // 880px
+const BUILD = 15;                            // segundos de montagem
+const PERIOD = 17.2;                         // montagem + pausa + fade
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+
+/* camadas auxiliares */
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+const S  = mk(COLS, ROWS), sg = S.getContext('2d', { willReadFrequently: true });   // cena em baixa resolução
+const S2 = mk(COLS, ROWS), s2 = S2.getContext('2d');                                // cena processada
+const L  = mk(W, SCENE_H), lg = L.getContext('2d');                                 // grade ampliada
+const T  = mk(W, SCENE_H);                                                          // textura de código
+
+/* PRNG determinístico */
+function rng(seed) { let a = seed >>> 0; return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+/* ---------- textura: um caractere de código por célula ---------- */
+(function buildTexture() {
+  const g = T.getContext('2d'), r = rng(7);
+  const chars = '01{}[]()<>=+-*/;:.,#$%&_abcdefghijklmnopqrstuvwxyzTAU';
+  g.font = '700 6px ui-monospace, Menlo, Consolas, monospace';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    const ch = chars[(r() * chars.length) | 0];
+    g.fillStyle = r() < 0.5 ? 'rgba(255,255,255,0.20)' : 'rgba(0,0,0,0.22)';
+    g.fillText(ch, x * CELL + CELL / 2, y * CELL + CELL / 2 + 0.5);
+  }
+  g.fillStyle = 'rgba(0,0,0,0.30)';            // linhas da grade
+  for (let x = 0; x <= COLS; x++) g.fillRect(x * CELL, 0, 1, SCENE_H);
+  for (let y = 0; y <= ROWS; y++) g.fillRect(0, y * CELL, W, 1);
+})();
+
+/* ---------- utilidades ---------- */
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const prog = (t, s, d) => clamp((t - s) / d);
+const easeOutCubic = p => 1 - Math.pow(1 - p, 3);
+const easeOutBack = p => { const c1 = 1.9, c3 = c1 + 1; return 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2); };
+
+/* ---------- elementos do buquê ---------- */
+const PALETTES = [
+  ['#f8b6bc', '#ea6a82', '#bd2c49'],
+  ['#fbc7c8', '#f08196', '#cf3d5a'],
+  ['#f0929e', '#d94d68', '#a82541'],
+];
+// x, y (centro), largura, rotação, paleta  — ordem = ordem de aparição
+const TULIPS = [
+  [50, 27, 26, -0.20, 0], [73, 19, 28, 0.00, 1], [97, 28, 26, 0.20, 2],
+  [33, 47, 28, -0.32, 1], [58, 45, 30, -0.08, 0], [85, 45, 30, 0.10, 2], [111, 49, 28, 0.32, 1],
+  [44, 69, 31, -0.14, 2], [73, 67, 33, 0.00, 0], [101, 71, 31, 0.17, 1],
+];
+const BASE = [72, 142];                        // onde os caules se encontram
+
+// gypsophila (respiração-de-bebê)
+const rb = rng(21);
+const BREATH = [];
+for (let i = 0; i < 9; i++) {
+  const ang = -Math.PI / 2 + (i - 4) * 0.2 + (rb() - 0.5) * 0.1;
+  const len = 70 + rb() * 40;
+  const bx = BASE[0] + (i - 4) * 2;
+  const tx = bx + Math.cos(ang) * len, ty = BASE[1] + Math.sin(ang) * len;
+  const dots = [];
+  for (let k = 0; k < 14; k++) {
+    const q = 0.55 + rb() * 0.45;
+    dots.push([bx + (tx - bx) * q + (rb() - 0.5) * 9, BASE[1] + (ty - BASE[1]) * q + (rb() - 0.5) * 9, 0.9 + rb() * 0.9]);
+  }
+  BREATH.push({ bx, tx, ty, dots });
+}
+
+function tulip(g, x, y, w, rot, pal, p, sway) {
+  if (p <= 0) return;
+  const h = w * 1.22, sc = easeOutBack(p);
+  const [PALE, MID, DEEP] = PALETTES[pal];
+  g.save();
+  g.translate(x + sway, y + h * 0.5);
+  g.rotate(rot);
+  g.scale(sc, sc);
+  g.translate(0, -h * 0.5);
+
+  // silhueta (pétalas externas)
+  let gr = g.createLinearGradient(0, -h / 2, 0, h / 2);
+  gr.addColorStop(0, PALE); gr.addColorStop(0.5, MID); gr.addColorStop(1, DEEP);
+  g.beginPath();
+  g.moveTo(0, .5 * h);
+  g.bezierCurveTo(-.55 * w, .48 * h, -.62 * w, -.05 * h, -.46 * w, -.5 * h);
+  g.quadraticCurveTo(-.30 * w, -.42 * h, -.16 * w, -.18 * h);
+  g.lineTo(0, -.56 * h);
+  g.lineTo(.16 * w, -.18 * h);
+  g.quadraticCurveTo(.30 * w, -.42 * h, .46 * w, -.5 * h);
+  g.bezierCurveTo(.62 * w, -.05 * h, .55 * w, .48 * h, 0, .5 * h);
+  g.closePath();
+  g.fillStyle = gr; g.fill();
+  g.lineWidth = 0.9; g.strokeStyle = 'rgba(110,18,42,.85)'; g.stroke();
+
+  // pétala da frente
+  gr = g.createLinearGradient(0, -h / 2, 0, h / 2);
+  gr.addColorStop(0, '#fcd3d5'); gr.addColorStop(0.35, PALE); gr.addColorStop(0.75, MID); gr.addColorStop(1, DEEP);
+  g.beginPath();
+  g.moveTo(0, -.5 * h);
+  g.bezierCurveTo(.38 * w, -.3 * h, .42 * w, .25 * h, 0, .48 * h);
+  g.bezierCurveTo(-.42 * w, .25 * h, -.38 * w, -.3 * h, 0, -.5 * h);
+  g.closePath();
+  g.globalAlpha = 0.92; g.fillStyle = gr; g.fill(); g.globalAlpha = 1;
+  g.lineWidth = 0.6; g.strokeStyle = 'rgba(140,30,55,.55)'; g.stroke();
+
+  // nervuras e brilho
+  g.strokeStyle = 'rgba(190,50,80,.35)'; g.lineWidth = 0.5;
+  for (const k of [-0.16, 0, 0.16]) {
+    g.beginPath(); g.moveTo(k * w * 0.4, -.38 * h); g.quadraticCurveTo(k * w * 1.2, 0, k * w * 0.5, .42 * h); g.stroke();
+  }
+  g.fillStyle = 'rgba(255,235,235,.45)';
+  g.beginPath(); g.ellipse(-.13 * w, -.08 * h, .07 * w, .18 * h, 0.15, 0, Math.PI * 2); g.fill();
+  // fenda entre as pétalas
+  g.fillStyle = 'rgba(120,20,45,.5)';
+  g.beginPath(); g.moveTo(-.12 * w, -.32 * h); g.lineTo(0, -.56 * h); g.lineTo(.12 * w, -.32 * h); g.closePath(); g.fill();
+  g.restore();
+}
+
+function leaf(g, x0, y0, x1, y1, bend, wd, p, sway) {
+  if (p <= 0) return;
+  const ex = x0 + (x1 - x0) * p, ey = y0 + (y1 - y0) * p;
+  const mx = (x0 + ex) / 2 + bend, my = (y0 + ey) / 2;
+  const dx = ex - x0, dy = ey - y0, n = Math.hypot(dx, dy) || 1, nx = -dy / n * wd, ny = dx / n * wd;
+  const gr = g.createLinearGradient(x0, y0, ex, ey);
+  gr.addColorStop(0, '#1f5a2a'); gr.addColorStop(1, '#4fa24a');
+  g.beginPath();
+  g.moveTo(x0, y0);
+  g.quadraticCurveTo(mx + nx, my + ny, ex + sway, ey);
+  g.quadraticCurveTo(mx - nx, my - ny, x0, y0);
+  g.fillStyle = gr; g.fill();
+  g.strokeStyle = 'rgba(15,60,25,.8)'; g.lineWidth = 0.6; g.stroke();
+  g.strokeStyle = 'rgba(160,220,130,.5)'; g.lineWidth = 0.5;
+  g.beginPath(); g.moveTo(x0, y0); g.quadraticCurveTo(mx, my, ex + sway, ey); g.stroke();
+}
+
+/* papel kraft */
+function paperGrad(g, x0, x1) {
+  const gr = g.createLinearGradient(x0, 0, x1, 0);
+  gr.addColorStop(0, '#6e502f'); gr.addColorStop(0.3, '#a67f4f');
+  gr.addColorStop(0.55, '#c29a62'); gr.addColorStop(0.85, '#94693c'); gr.addColorStop(1, '#654826');
+  return gr;
+}
+function backPaper(g) {
+  g.beginPath();
+  g.moveTo(56, 169);
+  g.bezierCurveTo(54, 152, 62, 146, 58, 136);
+  g.bezierCurveTo(44, 122, 16, 92, 14, 62);
+  g.quadraticCurveTo(24, 56, 34, 60);
+  g.quadraticCurveTo(72, 50, 110, 60);
+  g.quadraticCurveTo(120, 56, 130, 62);
+  g.bezierCurveTo(128, 92, 100, 122, 86, 136);
+  g.bezierCurveTo(82, 146, 90, 152, 88, 169);
+  g.quadraticCurveTo(72, 174, 56, 169);
+  g.closePath();
+  g.fillStyle = paperGrad(g, 14, 130); g.fill();
+  g.strokeStyle = 'rgba(70,45,20,.7)'; g.lineWidth = 0.8; g.stroke();
+}
+function frontFlap(g, side) { // side = -1 esquerda, +1 direita
+  const m = (x) => 72 + side * (x - 72) * -1;   // espelha em torno de x=72
+  g.beginPath();
+  g.moveTo(m(14), 64);
+  g.bezierCurveTo(m(16), 92, m(44), 122, m(58), 136);
+  g.bezierCurveTo(m(62), 146, m(54), 152, m(56), 169);
+  g.quadraticCurveTo(m(64), 172, m(73), 170);
+  g.lineTo(m(74), 140);
+  g.quadraticCurveTo(m(62), 94, m(14), 64);
+  g.closePath();
+  g.fillStyle = paperGrad(g, 14, 130); g.fill();
+  g.strokeStyle = 'rgba(70,45,20,.75)'; g.lineWidth = 0.8; g.stroke();
+  // dobras
+  g.lineWidth = 0.7;
+  for (let i = 0; i < 5; i++) {
+    const a = 0.12 + i * 0.17;
+    g.strokeStyle = i % 2 ? 'rgba(80,52,24,.38)' : 'rgba(255,236,190,.32)';
+    g.beginPath();
+    g.moveTo(m(20 + 38 * a), 70 + 66 * a * 0.8);
+    g.quadraticCurveTo(m(46 + 12 * a), 120 + 6 * i, m(60 - 2 * i), 168);
+    g.stroke();
+  }
+}
+
+function bow(g, p, t) {
+  if (p <= 0) return;
+  const sc = easeOutBack(p), cx = 72, cy = 139;
+  g.save();
+  g.translate(cx, cy); g.scale(sc, sc); g.translate(-cx, -cy);
+  const flutter = Math.sin(t * 1.6) * 0.8;
+  const PK = '#ec8f93', PKD = '#b95a66', PKL = '#f8b9b7';
+  // caudas
+  for (const s of [-1, 1]) {
+    const m = (x) => 72 + s * (x - 72);
+    g.beginPath();
+    g.moveTo(m(71), 142);
+    g.lineTo(m(55 + flutter * s), 168);
+    g.lineTo(m(62 + flutter * s), 172);
+    g.lineTo(m(76), 148);
+    g.closePath();
+    g.fillStyle = s < 0 ? PK : '#e07f86'; g.fill();
+    g.strokeStyle = PKD; g.lineWidth = 0.7; g.stroke();
+  }
+  // laços
+  for (const s of [-1, 1]) {
+    const m = (x) => 72 + s * (x - 72);
+    g.beginPath();
+    g.moveTo(m(70), 139);
+    g.bezierCurveTo(m(54), 118, m(30), 126, m(36), 142);
+    g.bezierCurveTo(m(40), 154, m(60), 148, m(70), 141);
+    g.closePath();
+    g.fillStyle = PK; g.fill();
+    g.strokeStyle = PKD; g.lineWidth = 0.8; g.stroke();
+    g.beginPath();
+    g.moveTo(m(66), 139);
+    g.bezierCurveTo(m(54), 128, m(42), 132, m(44), 141);
+    g.bezierCurveTo(m(47), 147, m(58), 145, m(66), 141);
+    g.closePath();
+    g.fillStyle = 'rgba(160,70,85,.55)'; g.fill();
+    g.strokeStyle = PKL; g.lineWidth = 0.7;
+    g.beginPath(); g.moveTo(m(66), 133); g.bezierCurveTo(m(52), 123, m(38), 130, m(40), 140); g.stroke();
+  }
+  // nó
+  g.beginPath();
+  if (g.roundRect) g.roundRect(66.5, 134, 11, 11, 3); else g.rect(66.5, 134, 11, 11);
+  g.fillStyle = '#f3a6a6'; g.fill(); g.strokeStyle = PKD; g.lineWidth = 0.8; g.stroke();
+  g.restore();
+}
+
+/* ---------- pétalas caindo ---------- */
+const rp = rng(99);
+const PETALS = Array.from({ length: 90 }, (_, i) => ({
+  x0: rp() * COLS, y0: rp() * (ROWS + 20), vy: 6 + rp() * 12, amp: 3 + rp() * 7,
+  f: 0.6 + rp() * 1.2, ph: rp() * 6.28, sz: rp() < 0.25 ? 3 : rp() < 0.6 ? 2 : 1,
+  col: ['#f4a3ad', '#e9788c', '#f7c0c4', '#d8556e'][(rp() * 4) | 0], on: i,
+}));
+
+/* ---------- cena ---------- */
+function drawScene(g, t) {
+  g.clearRect(0, 0, COLS, ROWS);
+  const pBack = easeOutCubic(prog(t, 0.2, 1.8));
+  const pStem = easeOutCubic(prog(t, 1.6, 1.8));
+  const pLeaf = easeOutCubic(prog(t, 8.4, 1.3));
+  const pFlap = easeOutCubic(prog(t, 9.0, 1.6));
+  const pBow  = prog(t, 10.6, 1.4);
+  const sway = Math.sin(t * 1.15) * 0.9;     // oscilação suave
+  const rot  = Math.sin(t * 1.15) * 0.006;
+
+  // papel de trás — revela de baixo para cima
+  if (pBack > 0) {
+    g.save();
+    const top = ROWS - pBack * (ROWS - 48);
+    g.beginPath(); g.rect(0, top, COLS, ROWS); g.clip();
+    backPaper(g);
+    g.strokeStyle = 'rgba(70,45,20,.35)'; g.lineWidth = 0.7;
+    for (let i = 0; i < 6; i++) {
+      g.beginPath(); g.moveTo(72 + (i - 2.5) * 5, 140);
+      g.quadraticCurveTo(72 + (i - 2.5) * 13, 100, 72 + (i - 2.5) * 20, 62); g.stroke();
+    }
+    g.restore();
+  }
+
+  // grupo de flores com leve balanço
+  g.save();
+  g.translate(BASE[0], BASE[1]); g.rotate(rot); g.translate(-BASE[0], -BASE[1]);
+
+  // caules
+  if (pStem > 0) {
+    TULIPS.forEach(([x, y, w], i) => {
+      const hh = w * 1.22, ex = x, ey = y + hh * 0.5;
+      const ox = BASE[0] + (i - 4.5) * 1.2;
+      const px = ox + (ex - ox) * pStem, py = BASE[1] + (ey - BASE[1]) * pStem;
+      g.strokeStyle = '#2f6b32'; g.lineWidth = 1.9;
+      g.beginPath(); g.moveTo(ox, BASE[1]); g.lineTo(px + sway * pStem, py); g.stroke();
+      g.strokeStyle = '#6bb55c'; g.lineWidth = 0.6;
+      g.beginPath(); g.moveTo(ox - 0.5, BASE[1]); g.lineTo(px - 0.5 + sway * pStem, py); g.stroke();
+    });
+    // respiração-de-bebê
+    for (const b of BREATH) {
+      const pp = pStem;
+      g.strokeStyle = '#5f9a52'; g.lineWidth = 0.5;
+      g.beginPath(); g.moveTo(b.bx, BASE[1]);
+      g.lineTo(b.bx + (b.tx - b.bx) * pp + sway * pp, BASE[1] + (b.ty - BASE[1]) * pp); g.stroke();
+      if (pp > 0.5) {
+        const a = (pp - 0.5) * 2;
+        g.fillStyle = `rgba(238,240,226,${a})`;
+        for (const [dx, dy, r] of b.dots) g.fillRect(Math.round(dx + sway), Math.round(dy), r > 1.3 ? 2 : 1, r > 1.3 ? 2 : 1);
+      }
+    }
+  }
+
+  // tulipas — uma a uma
+  TULIPS.forEach(([x, y, w, r, pal], i) => {
+    const p = prog(t, 3.0 + i * 0.62, 0.75);
+    tulip(g, x, y, w, r, pal, p, sway * (1 - y / 120));
+  });
+
+  // folhas
+  const LEAVES = [[70, 136, 36, 96, -8, 5], [74, 136, 108, 98, 8, 5], [72, 138, 52, 82, -6, 4], [72, 138, 94, 84, 6, 4], [70, 140, 70, 88, 0, 3.5]];
+  LEAVES.forEach(([x0, y0, x1, y1, bend, wd]) => leaf(g, x0, y0, x1, y1, bend, wd, pLeaf, sway * 0.5));
+  g.restore();
+
+  // papel da frente
+  if (pFlap > 0) {
+    g.save();
+    const top = ROWS - pFlap * (ROWS - 60);
+    g.beginPath(); g.rect(0, top, COLS, ROWS); g.clip();
+    frontFlap(g, -1); frontFlap(g, 1);
+    g.restore();
+  }
+  bow(g, pBow, t);
+}
+
+/* ---------- código digitado ---------- */
+const CODE = `def tulip(self, base, height, bloom):
+    axis = normalize(self.stem_dir + rng.uniform(-0.2, 0.2))
+    knots = np.array([0.0, 0.14, 0.42, 0.75, 1.0])
+    profile = np.array([0.04, 0.25, 0.35, 0.27, 0.08])
+    opened = closed + loose * (np.array([0.04, 0.29, 0.43]))
+    s = np.linspace(0, 1, int(1.25 * TULIP_HEIGHT))
+    for petal in range(6):
+        turn = TAU * petal / 6 + rng.uniform(-0.1, 0.1)
+        outer = petal % 2 == 0
+        for profile, flare in ((closed, 0.0), (opened, loose)):
+            r = np.polyval(np.polyfit(knots, profile, 4), s)
+            r = r * (1.0 + 0.060 * u - 0.07 * u ** 2)
+            r = r + lean * flare * s ** 2 + 0.020 * np.exp(-u / 0.10)
+            height = TULIP_HEIGHT * tall * s * (1.0 - 0.035 * flare * s ** 6)
+            grids.append(surface_grid(r * np.cos(angle), height))
+        border = 0.70 + 0.07 * np.sin(11 * s + wave)
+        color = mix(rgb(PETAL_PALE), rgb(PETAL_PINK), flame * 0.55)
+        heart = np.exp(-(u / 0.48 - 0.22 * s) ** 2) * smoothstep(0.98, 0.40, s)
+        vein = (0.5 + 0.5 * np.cos(u * 14 * (1 - 0.2 * s) + 0.5)) ** 3
+        color = mix(color, rgb(PETAL_DEEP), 0.30 * vein * flame)
+        if not outer:
+            color = color * (0.92 - 0.34 * smoothstep(0.35, 0.95, s))
+        for _ in range(DEW_PER_PETAL if outer else 0):
+            drop = rng.uniform(0.026, 0.040)
+            color = color * (1.0 - 0.30 * np.exp(-(ds + 0.9 * drop) ** 2))
+        self._add(path[-1], grids[0], sheet_normals(grids[0]))
+    for j in range(7):
+        out = np.array([math.cos(TAU * j / 6), 0.0, math.sin(TAU * j / 6)])
+        line = np.array([out * 0.4, out * 1.15 + (0, tall * 0.5, 0)])
+        tint = rgb(PISTIL_COLOR if j == 6 else ANTHER_COLOR)
+        self._add(line, tint, spacing=self.spacing)
+    self.wrap(paper="kraft", folds=5, ribbon=rgb(PETAL_PINK))
+    return self.render(frame, petals_falling=True)`.split('\n');
+const TOTAL_CH = CODE.reduce((a, l) => a + l.length + 1, 0);
+const KW = new Set(['def', 'for', 'in', 'if', 'not', 'else', 'return', 'range', 'import']);
+function tokens(line) {
+  const out = [], re = /(\s+|[A-Za-z_][A-Za-z_0-9]*|\d+\.?\d*|"[^"]*"|.)/g;
+  let m;
+  while ((m = re.exec(line))) {
+    const s = m[0]; let col = '#cfc7bb';
+    if (KW.has(s)) col = '#e8a15f';
+    else if (/^\d/.test(s)) col = '#d79bef';
+    else if (/^"/.test(s)) col = '#9ad69a';
+    else if (/^[A-Za-z_]/.test(s) && line[m.index + s.length] === '(') col = '#8cc8e6';
+    else if (/^[A-Z_]{3,}$/.test(s)) col = '#e8c27a';
+    out.push([s, col]);
+  }
+  return out;
+}
+
+/* ---------- raios de luz ---------- */
+function rays(t) {
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const beams = [[-40, 120, 380, 560, 0.00], [90, 210, 540, 700, 1.7], [-120, 10, 120, 330, 3.1]];
+  beams.forEach(([a, b, c, d, ph], i) => {
+    const al = 0.05 + 0.025 * Math.sin(t * 0.5 + ph);
+    const gr = ctx.createLinearGradient(a, 0, c, SCENE_H);
+    gr.addColorStop(0, `rgba(255,205,150,${al * 1.6})`); gr.addColorStop(1, 'rgba(255,205,150,0)');
+    ctx.fillStyle = gr;
+    ctx.beginPath(); ctx.moveTo(a, 0); ctx.lineTo(b, 0); ctx.lineTo(d + Math.sin(t * 0.3 + ph) * 25, SCENE_H); ctx.lineTo(c, SCENE_H); ctx.closePath(); ctx.fill();
+  });
+  ctx.restore();
+}
+
+/* ---------- loop principal ---------- */
+const birth = new Float32Array(COLS * ROWS).fill(-1);
+const params = new URLSearchParams(location.search);
+const frozen = params.has('t') ? parseFloat(params.get('t')) : null;
+let t0 = performance.now(), lastCycle = 0;
+
+function frame(now) {
+  let tt = frozen !== null ? frozen : (now - t0) / 1000;
+  const cycle = Math.floor(tt / PERIOD);
+  if (cycle !== lastCycle) { birth.fill(-1); lastCycle = cycle; }
+  const t = tt - cycle * PERIOD;                  // tempo dentro do ciclo
+  const bt = Math.min(t, BUILD);
+
+  /* 1. cena em baixa resolução */
+  drawScene(sg, bt);
+
+  /* 2. quantiza para células, com brilho de "nascimento" e cintilação */
+  const img = sg.getImageData(0, 0, COLS, ROWS), d = img.data;
+  for (let y = 0, i = 0, p = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++, i++, p += 4) {
+    if (d[p + 3] < 110) { d[p + 3] = 0; birth[i] = -1; continue; }
+    d[p + 3] = 255;
+    if (birth[i] < 0) birth[i] = t;
+    const f = 1 - (t - birth[i]) / 0.5;
+    const shimmer = Math.sin(x * 0.22 + y * 0.17 - t * 2.2) * 7;
+    const k = (f > 0 ? f * 75 : 0) + shimmer;
+    d[p] = clamp(d[p] * 0.86 + k, 0, 255); d[p + 1] = clamp(d[p + 1] * 0.84 + k, 0, 255); d[p + 2] = clamp(d[p + 2] * 0.84 + k, 0, 255);
+  }
+  s2.putImageData(img, 0, 0);
+
+  /* 3. pétalas (retângulos nítidos, sem suavização) */
+  const nAct = Math.min(PETALS.length, 12 + t * 5.5);
+  for (const q of PETALS) {
+    if (q.on > nAct) continue;
+    const y = ((q.y0 + t * q.vy) % (ROWS + 16)) - 8;
+    const x = q.x0 + Math.sin(t * q.f + q.ph) * q.amp;
+    s2.fillStyle = q.col;
+    s2.fillRect(Math.round(x), Math.round(y), q.sz, Math.max(1, q.sz - (q.sz > 2 ? 1 : 0)));
+  }
+
+  /* 4. amplia para a grade e aplica a textura de código só onde há célula */
+  lg.clearRect(0, 0, W, SCENE_H);
+  lg.imageSmoothingEnabled = false;
+  lg.globalCompositeOperation = 'source-over';
+  lg.drawImage(S2, 0, 0, W, SCENE_H);
+  lg.globalCompositeOperation = 'source-atop';
+  lg.drawImage(T, 0, 0);
+  lg.globalCompositeOperation = 'source-over';
+
+  /* 5. composição final */
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#050403'; ctx.fillRect(0, 0, W, H);
+  const glow = ctx.createRadialGradient(360, 470, 40, 360, 470, 430);
+  glow.addColorStop(0, 'rgba(120,70,40,.28)'); glow.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = glow; ctx.fillRect(0, 0, W, SCENE_H);
+  rays(t);
+  const fade = t > PERIOD - 0.9 ? clamp((PERIOD - t) / 0.9) : 1;
+  ctx.globalAlpha = fade;
+  ctx.drawImage(L, 0, 0);
+  ctx.globalAlpha = 1;
+
+  /* cabeçalho */
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#fff'; ctx.font = '600 25px system-ui, -apple-system, Segoe UI, sans-serif';
+  ctx.textAlign = 'left'; ctx.fillText('buquê.localhost', 38, 76);
+  ctx.textAlign = 'right';
+  const rem = Math.max(0, Math.ceil(BUILD - bt));
+  ctx.fillText('0:' + String(rem).padStart(2, '0'), W - 38, 76);
+
+  /* painel de código */
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#fff'; ctx.font = '600 20px system-ui, sans-serif';
+  ctx.fillText('buquê.localhost', 38, 930);
+
+  const typed = Math.floor(clamp(bt / 14) * TOTAL_CH);
+  let used = 0; const shown = [];
+  for (let li = 0; li < CODE.length; li++) {
+    const need = CODE[li].length + 1;
+    if (used + need <= typed) { shown.push([li, CODE[li]]); used += need; }
+    else { shown.push([li, CODE[li].slice(0, Math.max(0, typed - used)), true]); break; }
+  }
+  const VIS = 12, LH = 26, top = 970;
+  const view = shown.slice(-VIS);
+  ctx.font = '15px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace';
+  view.forEach(([li, txt, caret], k) => {
+    const y = top + (VIS - view.length + k) * LH + 18;
+    const a = 0.25 + 0.75 * ((VIS - view.length + k + 1) / VIS);
+    ctx.globalAlpha = a * fade;
+    ctx.fillStyle = '#5a5249'; ctx.textAlign = 'right';
+    ctx.fillText(String(293 + li), 78, y);
+    ctx.textAlign = 'left';
+    let x = 104;
+    for (const [s, col] of tokens(txt)) {
+      ctx.fillStyle = col; ctx.fillText(s, x, y); x += ctx.measureText(s).width;
+    }
+    if (caret && Math.floor(now / 400) % 2 === 0 || (caret && frozen !== null)) {
+      ctx.fillStyle = '#fff'; ctx.fillRect(x + 1, y - 13, 8, 16);
+    }
+  });
+  ctx.globalAlpha = 1;
+
+  if (frozen === null) requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
